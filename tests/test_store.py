@@ -14,6 +14,7 @@ from passage_mcp.config import Config
 from passage_mcp.store import (
     AgeStore,
     ConflictError,
+    ForbiddenError,
     InvalidNameError,
     NotFoundError,
 )
@@ -204,3 +205,26 @@ def test_listing_tolerates_directories_removed_mid_scan(store: AgeStore, monkeyp
 
     monkeypatch.setattr(Path, "is_dir", vanish)
     assert run(store.list_trash()) == []
+
+
+def test_decrypt_rejects_symlink_via_nofollow(store: AgeStore, tmp_path: Path):
+    outside = tmp_path / "outside.age"
+    outside.write_bytes(b"not-a-vault-file")
+    link = store._root / "llm" / "sneaky.age"
+    link.symlink_to(outside)
+    with pytest.raises(ForbiddenError):
+        run(store._decrypt(link))
+
+
+def test_decrypt_maps_vanished_file_to_not_found(store: AgeStore, monkeypatch):
+    run(store.add_secret("llm", "VANISH", "secret"))
+    real_existing = store._existing
+
+    def existing_then_unlink(folder: str, name: str) -> Path:
+        path = real_existing(folder, name)
+        path.unlink()
+        return path
+
+    monkeypatch.setattr(store, "_existing", existing_then_unlink)
+    with pytest.raises(NotFoundError):
+        run(store.get_login("llm", "VANISH"))

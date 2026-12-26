@@ -50,10 +50,12 @@ def combined(tmp_path, monkeypatch):
         'tenants_dir': str(tmp_path / 'tenants'), 'tenant_keys_dir': str(tmp_path / 'keys'),
     }))
     mcp = MCPServer('combined-http-test')
-    server._register_tools(mcp)
-    server._register_routes(mcp)
-    with TestClient(server._build_app(mcp, str(config))) as client:
-        yield client, tmp_path
+    state = server._AppState(http=True)
+    server._register_tools(mcp, state)
+    server._register_routes(mcp, state)
+    app = server._build_app(mcp, str(config), state)
+    with TestClient(app) as client:
+        yield client, tmp_path, app
 
 
 def browser(client, sub, operation, **arguments):
@@ -66,7 +68,7 @@ def browser(client, sub, operation, **arguments):
 
 @pytest.mark.parametrize('sub', ['여우😀 +%2F/', 'café', '42', '%FF'])
 def test_encoded_subject_passes_both_http_guards(combined, sub):
-    client, _ = combined
+    client, _, _ = combined
     assert client.get('/api/session', headers=identity(sub)).json()['sub'] == sub
     browser(client, sub, 'folders/create', folder='unicode')
     browser(client, sub, 'secrets/create', folder='unicode', item_name='saved', value=sub)
@@ -76,10 +78,10 @@ def test_encoded_subject_passes_both_http_guards(combined, sub):
 
 @pytest.mark.parametrize('bad', ['', '%', '%E', '%zz', '%FF', '%C0%AF', '%ED%A0%80', '%F0%9F'])
 def test_malformed_subject_rejected_before_store_selection(combined, monkeypatch, bad):
-    client, path = combined
+    client, path, app = combined
     async def forbidden_selection(sub):
         pytest.fail('Malformed subject selected a store')
-    monkeypatch.setattr(server._tenants, 'get_store', forbidden_selection)
+    monkeypatch.setattr(app.state.tenants, 'get_store', forbidden_selection)
     response = client.post('/api/folders/list', json={}, headers={
         **identity(bad or 'alice'), 'X-Passage-Subject': bad, 'Origin': ORIGIN,
     })
@@ -102,7 +104,7 @@ def mcp_tool(client, sub, name, **arguments):
 @pytest.mark.parametrize('value', ['', '  fixture-秘密\nwith whitespace\n', '{"password":"literal JSON, not a login"}'])
 def test_fleet_cli_secret_read_contract(combined, value):
     """The pipe client needs an exact string, not a masked or trimmed value."""
-    client, _ = combined
+    client, _, _ = combined
     browser(client, 'cli-user', 'folders/create', folder='cli')
     browser(client, 'cli-user', 'secrets/create', folder='cli', item_name='value', value=value)
     response = client.post('/mcp', headers={
@@ -125,7 +127,7 @@ def test_fleet_cli_secret_read_contract(combined, value):
 
 
 def test_fleet_cli_username_read_contract(combined):
-    client, _ = combined
+    client, _, _ = combined
     browser(client, 'cli-user', 'folders/create', folder='cli')
     browser(client, 'cli-user', 'logins/create', folder='cli', item_name='login',
             username='fox', password='fixture-password')
@@ -141,7 +143,7 @@ def test_fleet_cli_username_read_contract(combined):
 
 
 def test_session_assets_and_rejections_do_not_allocate(combined):
-    client, path = combined
+    client, path, _ = combined
     for sub in ('alice', 'bob', '1'):
         response = client.get('/api/session', headers=identity(sub))
         assert response.status_code == 200
@@ -174,8 +176,22 @@ def test_session_assets_and_rejections_do_not_allocate(combined):
     assert list((path / 'tenants').iterdir()) == []
 
 
+def test_non_owner_redirect_and_404_do_not_provision_vault(combined):
+    client, path, _ = combined
+    redirect = client.get('/', headers=identity('alice'), follow_redirects=False)
+    assert redirect.status_code == 308
+    assert redirect.headers['location'] == 'https://auth.lost.plus/#passage'
+    assert client.get('/missing', headers=identity('alice')).status_code == 404
+    assert client.get('/assets/vault.js', headers=identity('alice')).status_code == 404
+    assert client.post('/api/nonexistent', json={}, headers={
+        **identity('alice'), 'X-Passage-Subject': 'alice', 'Origin': ORIGIN,
+    }).status_code == 404
+    assert list((path / 'tenants').iterdir()) == []
+    assert list((path / 'keys').iterdir()) == []
+
+
 def test_browser_and_mcp_share_only_the_authenticated_vault(combined):
-    client, path = combined
+    client, path, _ = combined
     owner_before = {p.relative_to(path / 'owner'): p.read_bytes()
                     for p in (path / 'owner').rglob('*') if p.is_file()}
     key_before = (path / 'owner.key').read_bytes()
