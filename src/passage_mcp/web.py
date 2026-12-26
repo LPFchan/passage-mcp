@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping
-from typing import TypedDict, TypeVar
+from typing import TypeVar
 
 from mcp.server import MCPServer
 from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
+from typing_extensions import TypedDict
 
 from .config import DEFAULT_ORIGIN
 from .identity import Identity, decode_subject, header_values

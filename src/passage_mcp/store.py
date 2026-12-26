@@ -35,9 +35,9 @@ import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TypedDict
 
 from mcp.server.mcpserver.exceptions import ToolError
+from typing_extensions import TypedDict
 
 from .config import Config
 
