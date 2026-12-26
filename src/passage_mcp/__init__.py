@@ -1,1 +1,1 @@
-"""Vaultwarden MCP server — AI agent secrets bridge."""
+"""Passage MCP server — age-encrypted secrets bridge for AI agents and web clients."""

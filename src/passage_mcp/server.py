@@ -5,25 +5,69 @@ import contextlib
 import logging
 import os
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextvars import ContextVar
+from dataclasses import dataclass
 
+import uvicorn
 from mcp.server import CacheHint, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
+from starlette.requests import Request
 from starlette.responses import JSONResponse
-import uvicorn
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-from .config import Config
-from .store import AgeStore, InternalError
-from .identity import decode_subject, header_values, identity_from
+from .config import DEFAULT_ORIGIN, Config
+from .identity import Identity, header_values, identity_from
+from .store import (
+    AgeStore,
+    FolderEntry,
+    InternalError,
+    LoginRecord,
+    OkResult,
+    SearchResult,
+    SecretGroup,
+    TrashEntry,
+)
 from .tenancy import TenantManager
+from .web import register_routes
 
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
+_UNAUTH_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+}
 
-_client: AgeStore | None = None
-_tenants: TenantManager | None = None
-_http_mode = False
-_request_client: ContextVar[AgeStore | None] = ContextVar("passage_store", default=None)
+
+@dataclass(slots=True)
+class _RequestContext:
+    identity: Identity
+    store: AgeStore | None = None
+
+
+_request_context: ContextVar[_RequestContext | None] = ContextVar("passage_request", default=None)
+
+
+class _AppState:
+    def __init__(self, *, http: bool = False) -> None:
+        self.http = http
+        self.client: AgeStore | None = None
+        self.tenants: TenantManager | None = None
+        self.origin: str = DEFAULT_ORIGIN
+
+    async def get_store(self) -> AgeStore:
+        if self.http:
+            ctx = _request_context.get()
+            if ctx is None:
+                raise InternalError("No request vault selected")
+            if ctx.store is None:
+                if self.tenants is None:
+                    raise InternalError("Tenant manager not initialized")
+                ctx.store = await self.tenants.get_store(ctx.identity.sub)
+            return ctx.store
+        if self.client is None:
+            raise InternalError("Server not initialized")
+        return self.client
 
 
 def _setup_logging() -> None:
@@ -36,25 +80,15 @@ def _setup_logging() -> None:
     logging.getLogger("uvicorn").setLevel(logging.WARNING)
 
 
-def _require_client() -> AgeStore:
-    if _http_mode:
-        client = _request_client.get()
-        if client is None:
-            raise InternalError("No request vault selected")
-        return client
-    if _client is None:
-        raise InternalError("Server not initialized")
-    return _client
-
-
 # -- request identity ------------------------------------------------------
 
 
 class _IdentityMiddleware:
-    def __init__(self, app):
+    def __init__(self, app: ASGIApp, state: _AppState) -> None:
         self.app = app
+        self.state = state
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -65,58 +99,50 @@ class _IdentityMiddleware:
         headers = header_values(scope.get("headers", []))
         identity = identity_from(headers)
         if identity is None:
-            await JSONResponse({"error": "Gateway identity missing or malformed"}, status_code=401)(scope, receive, send)
+            response = JSONResponse(
+                {"error": "Gateway identity missing or malformed"},
+                status_code=401,
+                headers=_UNAUTH_HEADERS,
+            )
+            await response(scope, receive, send)
             return
-        path = scope["path"]
-        api = path == "/api" or path.startswith("/api/")
-        session = path == "/api/session" and scope["method"] == "GET"
-        if api and not session:
-            subject = decode_subject(headers.get("x-passage-subject"))
-            if subject != identity["sub"]:
-                await JSONResponse({"error": "Session subject mismatch"}, status_code=403)(scope, receive, send)
-                return
-            if scope["method"] not in {"GET", "HEAD", "OPTIONS"} and headers.get("origin") != "https://passage.lost.plus":
-                await JSONResponse({"error": "Invalid request origin"}, status_code=403)(scope, receive, send)
-                return
         scope.setdefault("state", {})["passage_identity"] = identity
-        token = _request_client.set(None)
+        token = _request_context.set(_RequestContext(identity=identity))
         try:
-            if not session:
-                if _tenants is None:
-                    raise InternalError("Tenant manager not initialized")
-                _request_client.set(await _tenants.get_store(identity["sub"]))
             await self.app(scope, receive, send)
         finally:
-            _request_client.reset(token)
+            _request_context.reset(token)
 
 
 # -- lifespan --------------------------------------------------------------
 
 
-def _build_lifespan(config_path: str, *, http: bool = False):
+def _build_lifespan(
+    config_path: str,
+    state: _AppState,
+) -> Callable[[MCPServer], contextlib.AbstractAsyncContextManager[None]]:
     @contextlib.asynccontextmanager
     async def lifespan(_server: MCPServer) -> AsyncIterator[None]:
-        global _client, _tenants, _http_mode
         logger = logging.getLogger(__name__)
         logger.info("Loading config from %s", config_path)
 
         config = Config.from_path(config_path)
         logger.info("Store %s, identity %s", config.store_dir, config.identity_file)
 
-        _http_mode = http
-        _client = AgeStore(config)
+        state.origin = config.origin
+        client = AgeStore(config)
+        state.client = client
         try:
-            if http:
-                _tenants = TenantManager(config, _client)
-            await _client.validate()
+            if state.http:
+                state.tenants = TenantManager(config, client)
+            await client.validate()
             logger.info("Startup validation passed")
             yield
         finally:
-            if _client is not None:
-                await _client.close()
-                _client = None
-            _tenants = None
-            _http_mode = False
+            if state.client is not None:
+                await state.client.close()
+                state.client = None
+            state.tenants = None
 
     return lifespan
 
@@ -124,114 +150,112 @@ def _build_lifespan(config_path: str, *, http: bool = False):
 # -- tools ----------------------------------------------------------------
 
 
-def _register_tools(mcp_server: MCPServer) -> None:
+def _register_tools(mcp_server: MCPServer, state: _AppState) -> None:
     @mcp_server.tool()
     async def get_secret(folder: str, item_name: str) -> str:
         """Retrieve a secret value from the encrypted store."""
-        return await _require_client().get_secret(folder, item_name)
+        return await (await state.get_store()).get_secret(folder, item_name)
 
     @mcp_server.tool()
-    async def get_login(folder: str, item_name: str) -> dict:
+    async def get_login(folder: str, item_name: str) -> LoginRecord:
         """Retrieve a full login entry (username and password) from the encrypted store."""
-        return await _require_client().get_login(folder, item_name)
+        return await (await state.get_store()).get_login(folder, item_name)
 
     @mcp_server.tool()
-    async def list_secrets(folder: str | None = None) -> list[dict]:
+    async def list_secrets(folder: str | None = None) -> list[SecretGroup]:
         """List available secret names (never the values themselves)."""
-        return await _require_client().list_secrets(folder)
+        return await (await state.get_store()).list_secrets(folder)
 
     @mcp_server.tool()
-    async def add_secret(folder: str, item_name: str, value: str) -> dict:
+    async def add_secret(folder: str, item_name: str, value: str) -> OkResult:
         """Add a new secret to a folder. The folder must already exist."""
-        await _require_client().add_secret(folder, item_name, value)
+        await (await state.get_store()).add_secret(folder, item_name, value)
         return {"ok": True}
 
     @mcp_server.tool()
-    async def add_login(folder: str, item_name: str, username: str, password: str) -> dict:
+    async def add_login(folder: str, item_name: str, username: str, password: str) -> OkResult:
         """Add a new login entry (username + password) to a folder."""
-        await _require_client().add_login(folder, item_name, username, password)
+        await (await state.get_store()).add_login(folder, item_name, username, password)
         return {"ok": True}
 
     @mcp_server.tool()
-    async def edit_secret(folder: str, item_name: str, value: str) -> dict:
+    async def edit_secret(folder: str, item_name: str, value: str) -> OkResult:
         """Update an existing secret's value."""
-        await _require_client().edit_secret(folder, item_name, value)
+        await (await state.get_store()).edit_secret(folder, item_name, value)
         return {"ok": True}
 
     @mcp_server.tool()
-    async def delete_secret(folder: str, item_name: str) -> dict:
+    async def delete_secret(folder: str, item_name: str) -> OkResult:
         """Soft-delete a secret (moves it to trash; recover with recover_secret)."""
-        await _require_client().delete_secret(folder, item_name)
+        await (await state.get_store()).delete_secret(folder, item_name)
         return {"ok": True}
 
     @mcp_server.tool()
-    async def recover_secret(folder: str, item_name: str) -> dict:
+    async def recover_secret(folder: str, item_name: str) -> OkResult:
         """Recover a soft-deleted secret from trash."""
-        await _require_client().recover_secret(folder, item_name)
+        await (await state.get_store()).recover_secret(folder, item_name)
         return {"ok": True}
 
     @mcp_server.tool()
-    async def add_folder(folder: str) -> dict:
+    async def add_folder(folder: str) -> OkResult:
         """Create a new folder for organizing secrets."""
-        await _require_client().add_folder(folder)
+        await (await state.get_store()).add_folder(folder)
         return {"ok": True}
 
     @mcp_server.tool()
-    async def delete_folder(folder: str) -> dict:
+    async def delete_folder(folder: str) -> OkResult:
         """Delete an empty folder."""
-        await _require_client().delete_folder(folder)
+        await (await state.get_store()).delete_folder(folder)
         return {"ok": True}
 
     @mcp_server.tool()
-    async def list_trash() -> list[dict]:
+    async def list_trash() -> list[TrashEntry]:
         """List soft-deleted secrets currently in trash."""
-        return await _require_client().list_trash()
+        return await (await state.get_store()).list_trash()
 
     @mcp_server.tool()
-    async def move_secret(folder: str, item_name: str, target_folder: str) -> dict:
+    async def move_secret(folder: str, item_name: str, target_folder: str) -> OkResult:
         """Move a secret to a different folder."""
-        await _require_client().move_secret(folder, item_name, target_folder)
+        await (await state.get_store()).move_secret(folder, item_name, target_folder)
         return {"ok": True}
 
     @mcp_server.tool()
-    async def rename_secret(folder: str, item_name: str, new_name: str) -> dict:
+    async def rename_secret(folder: str, item_name: str, new_name: str) -> OkResult:
         """Rename a secret (keeps the same value and folder)."""
-        await _require_client().rename_secret(folder, item_name, new_name)
+        await (await state.get_store()).rename_secret(folder, item_name, new_name)
         return {"ok": True}
 
     @mcp_server.tool()
-    async def list_folders() -> list[dict]:
+    async def list_folders() -> list[FolderEntry]:
         """List all folders."""
-        return await _require_client().list_folders()
+        return await (await state.get_store()).list_folders()
 
     @mcp_server.tool()
-    async def rename_folder(folder: str, new_name: str) -> dict:
+    async def rename_folder(folder: str, new_name: str) -> OkResult:
         """Rename a folder."""
-        await _require_client().rename_folder(folder, new_name)
+        await (await state.get_store()).rename_folder(folder, new_name)
         return {"ok": True}
 
     @mcp_server.tool()
-    async def empty_trash() -> dict:
+    async def empty_trash() -> OkResult:
         """Permanently delete all soft-deleted items in trash."""
-        await _require_client().empty_trash()
+        await (await state.get_store()).empty_trash()
         return {"ok": True}
 
     @mcp_server.tool()
-    async def search_secrets(query: str) -> list[dict]:
+    async def search_secrets(query: str) -> list[SearchResult]:
         """Search secrets by name across all folders. Returns folder + item_name for each match."""
-        return await _require_client().search_secrets(query)
+        return await (await state.get_store()).search_secrets(query)
 
 
 # -- routes ----------------------------------------------------------------
 
 
-def _register_routes(mcp_server: MCPServer) -> None:
-    from .web import register_routes
-
-    register_routes(mcp_server, _require_client)
+def _register_routes(mcp_server: MCPServer, state: _AppState) -> None:
+    register_routes(mcp_server, state.get_store, origin=lambda: state.origin)
 
     @mcp_server.custom_route("/healthz", methods=["GET"], include_in_schema=False)
-    async def health_route(request):
+    async def health_route(request: Request) -> JSONResponse:
         del request
         return JSONResponse({"ok": True})
 
@@ -246,7 +270,7 @@ def _build_transport_security() -> TransportSecuritySettings:
 # -- main -----------------------------------------------------------------
 
 
-def _build_app(mcp_server: MCPServer, config_path: str) -> object:
+def _build_app(mcp_server: MCPServer, config_path: str, state: _AppState) -> _IdentityMiddleware:
     inner = mcp_server.streamable_http_app(
         streamable_http_path="/mcp",
         json_response=True,
@@ -254,16 +278,14 @@ def _build_app(mcp_server: MCPServer, config_path: str) -> object:
         host=os.environ.get("HOST", "127.0.0.1"),
         transport_security=_build_transport_security(),
     )
-    sdk_lifespan = inner.router.lifespan_context
 
     @contextlib.asynccontextmanager
-    async def lifespan(app):
-        async with _build_lifespan(config_path, http=True)(mcp_server):
-            async with sdk_lifespan(app):
-                yield
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        async with _build_lifespan(config_path, state)(mcp_server), inner.router.lifespan_context(inner):
+            yield
 
-    inner.router.lifespan_context = lifespan
-    return _IdentityMiddleware(inner)
+    wrapper = Starlette(routes=inner.routes, lifespan=lifespan)
+    return _IdentityMiddleware(wrapper, state)
 
 
 def main() -> None:
@@ -274,9 +296,10 @@ def main() -> None:
 
     _setup_logging()
 
+    state = _AppState(http=not args.stdio)
     mcp = MCPServer(
         "passage",
-        lifespan=_build_lifespan(args.config) if args.stdio else None,
+        lifespan=_build_lifespan(args.config, state) if args.stdio else None,
         version="0.2.0",
         cache_hints={
             "server/discover": CacheHint(ttl_ms=300_000, scope="public"),
@@ -284,9 +307,9 @@ def main() -> None:
         },
     )
 
-    _register_tools(mcp)
+    _register_tools(mcp, state)
     if not args.stdio:
-        _register_routes(mcp)
+        _register_routes(mcp, state)
 
     if args.stdio:
         try:
@@ -298,7 +321,7 @@ def main() -> None:
             sys.exit(1)
         return
 
-    app = _build_app(mcp, args.config)
+    app = _build_app(mcp, args.config, state)
 
     uvicorn.run(
         app,

@@ -1,43 +1,53 @@
 """Browser routes tested without trusting the deployment middleware."""
 from contextvars import ContextVar
+from unittest.mock import AsyncMock
 from urllib.parse import quote, unquote
 
 import pytest
-from unittest.mock import AsyncMock
 from mcp.server import MCPServer
 from starlette.testclient import TestClient
+from test_store import store  # noqa: F401 - reuse real age-encrypted fixture
 
-from passage_mcp.web import HEADERS, MAX_BODY, ORIGIN, register_routes
+from passage_mcp.identity import Identity
 from passage_mcp.store import InternalError
-from test_store import store  # reuse real age-encrypted fixture
+from passage_mcp.web import HEADERS, MAX_BODY, ORIGIN, register_routes
 
 
 @pytest.fixture
-def client(store):
+def client(store):  # noqa: F811
     current = ContextVar('web_test_store')
     calls = []
     bob_store = AsyncMock()
-    bob_store.list_folders.return_value = [{'name':'bob-private-folder'}]
-    def get_store():
+    bob_store.list_folders.return_value = [{'name': 'bob-private-folder'}]
+
+    async def get_store():
         calls.append(True)
         return current.get()
+
     server = MCPServer('web-test')
     register_routes(server, get_store)
     inner = server.streamable_http_app(stateless_http=True)
+
     async def identity_app(scope, receive, send):
         scope['state'] = dict(scope.get('state', {}))
         scope['state'].pop('passage_identity', None)
         headers = dict(scope.get('headers', []))
         sub = unquote(headers.get(b'x-test-account', b'alice').decode(), errors='strict')
         if sub != 'anonymous':
-            scope['state']['passage_identity'] = {'sub':sub, 'email':sub+'@example.com', 'private':'omit'}
+            scope['state']['passage_identity'] = Identity(
+                sub=sub,
+                email=sub + '@example.com',
+                name='Test',
+                role='user',
+            )
         token = current.set(bob_store if sub == 'bob' else store)
         try:
             await inner(scope, receive, send)
         finally:
             current.reset(token)
+
     with TestClient(identity_app) as c:
-        c.headers.update({'Origin':ORIGIN, 'X-Passage-Subject':'alice'})
+        c.headers.update({'Origin': ORIGIN, 'X-Passage-Subject': 'alice'})
         c.store_calls = calls
         c.store = store
         yield c
@@ -49,15 +59,14 @@ def post(client, path, **data):
 
 def test_session_and_guards(client):
     session = client.get('/api/session')
-    assert session.json()['sub'] == 'alice'
-    assert 'private' not in session.json()
-    assert post(client,'folders/list').status_code == 200
+    assert session.json() == {'sub': 'alice', 'email': 'alice@example.com', 'name': 'Test', 'role': 'user'}
+    assert post(client, 'folders/list').status_code == 200
     n = len(client.store_calls)
-    assert client.post('/api/folders/list',json={},headers={'X-Test-Account':'bob'}).status_code == 409
-    assert client.post('/api/folders/list',json={},headers={'Origin':'https://evil.example'}).status_code == 403
-    assert client.post('/api/folders/list',json={},headers={'Origin':''}).status_code == 403
-    assert client.post('/api/folders/list',json={},headers={'X-Test-Account':'anonymous'}).status_code == 401
-    assert client.get('/api/session',headers={'X-Test-Account':'anonymous'}).status_code == 401
+    assert client.post('/api/folders/list', json={}, headers={'X-Test-Account': 'bob'}).status_code == 403
+    assert client.post('/api/folders/list', json={}, headers={'Origin': 'https://evil.example'}).status_code == 403
+    assert client.post('/api/folders/list', json={}, headers={'Origin': ''}).status_code == 403
+    assert client.post('/api/folders/list', json={}, headers={'X-Test-Account': 'anonymous'}).status_code == 401
+    assert client.get('/api/session', headers={'X-Test-Account': 'anonymous'}).status_code == 401
     assert len(client.store_calls) == n
 
 
@@ -76,7 +85,7 @@ def test_route_rejects_malformed_subject_without_store(client, bad):
     response = client.post('/api/folders/list', json={}, headers={
         'X-Test-Account': quote(bad or 'alice', safe=''), 'X-Passage-Subject': bad,
     })
-    assert response.status_code == 409
+    assert response.status_code == 403
     assert not client.store_calls
 
 
@@ -87,9 +96,15 @@ def test_malformed_fields(client,data):
 
 
 def test_malformed_and_oversized(client):
-    assert client.post('/api/folders/create',content='{',headers={'Content-Type':'application/json'}).status_code == 400
-    assert client.post('/api/folders/create',content='{}').status_code == 400
-    assert client.post('/api/folders/create',content=b'x'*(MAX_BODY+1),headers={'Content-Type':'application/json'}).status_code == 413
+    malformed = client.post('/api/folders/create', content='{', headers={'Content-Type': 'application/json'})
+    assert malformed.status_code == 400
+    assert client.post('/api/folders/create', content='{}').status_code == 400
+    oversized = client.post(
+        '/api/folders/create',
+        content=b'x' * (MAX_BODY + 1),
+        headers={'Content-Type': 'application/json'},
+    )
+    assert oversized.status_code == 413
     assert not client.store_calls
 
 
@@ -122,13 +137,14 @@ def test_crud_and_trash(client):
 
 
 def test_dashboard_redirect_and_private_headers(client):
-    response = client.get('/', follow_redirects=False)
-    assert response.status_code == 308
-    assert response.headers['location'] == 'https://auth.lost.plus/#passage'
-    for response in [response, client.get('/api/session'),
+    redirect = client.get('/', follow_redirects=False)
+    assert redirect.status_code == 308
+    assert redirect.headers['location'] == 'https://auth.lost.plus/#passage'
+    for response in [redirect, client.get('/api/session'),
                      post(client, 'secrets/read', folder='missing', item_name='x')]:
         for key, value in HEADERS.items():
             assert response.headers[key] == value
+        assert 'content-security-policy' not in response.headers
     assert client.get('/assets/vault.js').status_code == 404
 
 
@@ -183,14 +199,25 @@ def test_credential_list_exposes_only_masked_tails(client):
 def test_listing_skips_entries_removed_during_masking(client, monkeypatch, late):
     client.portal.call(client.store.add_secret, 'infra', 'gone', 'secret-gone')
     client.portal.call(client.store.add_secret, 'infra', 'kept', 'secret-kept')
-    original = client.store.get_login
-    async def disappearing(folder, item_name):
-        if item_name == 'gone':
-            await client.store.delete_secret(folder, item_name)
-            if late:
-                raise InternalError('age lost its input file')
-        return await original(folder, item_name)
-    monkeypatch.setattr(client.store, 'get_login', disappearing)
+    if late:
+        real_existing = client.store._existing
+
+        def existing_then_unlink(folder, item_name):
+            path = real_existing(folder, item_name)
+            if item_name == 'gone':
+                path.unlink()
+            return path
+
+        monkeypatch.setattr(client.store, '_existing', existing_then_unlink)
+    else:
+        original = client.store.get_login
+
+        async def disappearing(folder, item_name):
+            if item_name == 'gone':
+                await client.store.delete_secret(folder, item_name)
+            return await original(folder, item_name)
+
+        monkeypatch.setattr(client.store, 'get_login', disappearing)
     response = post(client, 'secrets/list', folder='infra')
     assert response.status_code == 200
     assert [item['name'] for item in response.json()['data'][0]['items']] == ['kept']

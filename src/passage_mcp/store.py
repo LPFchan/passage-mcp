@@ -24,13 +24,18 @@ startup.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import errno
 import json
 import logging
 import os
 import shutil
+import stat
 import time
-from datetime import datetime, timezone
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypedDict
 
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -42,6 +47,40 @@ SUFFIX = ".age"
 TRASH_DIR = ".trash"
 RECIPIENTS_FILE = ".age-recipients"
 MAX_NAME_LEN = 200
+
+
+class LoginRecord(TypedDict):
+    password: str
+    username: str
+
+
+class ListedItem(TypedDict):
+    name: str
+    added: int
+
+
+class SecretGroup(TypedDict):
+    folder: str
+    items: list[ListedItem]
+
+
+class FolderEntry(TypedDict):
+    name: str
+
+
+class SearchResult(TypedDict):
+    folder: str
+    item_name: str
+
+
+class TrashEntry(TypedDict):
+    folder: str
+    name: str
+    deleted_date: str
+
+
+class OkResult(TypedDict):
+    ok: bool
 
 
 class StoreError(ToolError):
@@ -72,6 +111,26 @@ class InternalError(StoreError):
     pass
 
 
+def safe_path(path: Path, *, error_cls: type[StoreError] = ForbiddenError) -> Path:
+    absolute = path.absolute()
+    for component in (absolute, *absolute.parents):
+        if component.is_symlink():
+            raise error_cls("Symlinks are not supported in vault paths")
+    return absolute
+
+
+def read_recipients(path: Path) -> list[str]:
+    return [
+        line.strip()
+        for line in path.read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+
+def recipients_match(public_keys: str, recipients: Sequence[str]) -> bool:
+    return any(pub in recipients for pub in public_keys.split())
+
+
 def _check_name(value: str, what: str) -> str:
     if not isinstance(value, str) or not value:
         raise InvalidNameError(f"{what} must be a non-empty string")
@@ -86,7 +145,7 @@ def _check_name(value: str, what: str) -> str:
     return value
 
 
-def _parse_record(raw: bytes) -> dict:
+def _parse_record(raw: bytes) -> LoginRecord:
     try:
         obj = json.loads(raw)
     except ValueError:
@@ -101,30 +160,42 @@ def _parse_record(raw: bytes) -> dict:
     return {"password": raw.decode("utf-8", errors="replace").rstrip("\n"), "username": ""}
 
 
+def _read_ciphertext(path: Path) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError as exc:
+        raise NotFoundError(f"Item not found: {path.stem}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ForbiddenError("Symlinks are not supported in vault paths") from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise NotFoundError(f"Item not found: {path.stem}")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read()
+
+
 class AgeStore:
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, *, lock: asyncio.Lock | None = None) -> None:
         self._root: Path = config.store_dir.absolute()
         self._identity: Path = config.identity_file.absolute()
         self._recipients: Path = self._root / RECIPIENTS_FILE
-        self._lock = asyncio.Lock()
+        self._lock = lock if lock is not None else asyncio.Lock()
 
     # -- paths ---------------------------------------------------------------
 
-    @staticmethod
-    def _safe(path: Path) -> Path:
-        for component in (path, *path.parents):
-            if component.is_symlink():
-                raise ForbiddenError("Symlinks are not supported in vault paths")
-        return path
-
     def _folder_dir(self, folder: str) -> Path:
-        return self._safe(self._root / _check_name(folder, "folder"))
+        return safe_path(self._root / _check_name(folder, "folder"))
 
     def _item_path(self, folder: str, name: str) -> Path:
-        return self._safe(self._folder_dir(folder) / (_check_name(name, "item_name") + SUFFIX))
+        return safe_path(self._folder_dir(folder) / (_check_name(name, "item_name") + SUFFIX))
 
     def _trash_path(self, folder: str, name: str) -> Path:
-        return self._safe(
+        return safe_path(
             self._root
             / TRASH_DIR
             / _check_name(folder, "folder")
@@ -164,15 +235,16 @@ class AgeStore:
             raise InternalError(f"{binary} exited {proc.returncode}: {msg}")
         return out
 
-    async def _decrypt(self, path: Path) -> dict:
-        self._safe(path)
-        self._safe(self._identity)
-        raw = await self._run("age", "-d", "-i", str(self._identity), str(path))
+    async def _decrypt(self, path: Path) -> LoginRecord:
+        safe_path(path)
+        safe_path(self._identity)
+        ciphertext = _read_ciphertext(path)
+        raw = await self._run("age", "-d", "-i", str(self._identity), stdin=ciphertext)
         return _parse_record(raw)
 
-    async def _encrypt(self, path: Path, record: dict) -> None:
-        self._safe(path)
-        self._safe(self._recipients)
+    async def _encrypt(self, path: Path, record: LoginRecord) -> None:
+        safe_path(path)
+        safe_path(self._recipients)
         payload = json.dumps(record, ensure_ascii=False).encode("utf-8")
         tmp = path.with_name(path.name + ".tmp")
         tmp.unlink(missing_ok=True)
@@ -194,21 +266,21 @@ class AgeStore:
             return []
 
     def _iter_folders(self) -> list[str]:
-        self._safe(self._root)
+        safe_path(self._root)
         if not self._root.is_dir():
             return []
         return sorted(
-            p.name for p in self._entries(self._root) if self._safe(p).is_dir() and not p.name.startswith(".")
+            p.name for p in self._entries(self._root) if safe_path(p).is_dir() and not p.name.startswith(".")
         )
 
     def _iter_items(self, folder_dir: Path) -> list[str]:
-        self._safe(folder_dir)
+        safe_path(folder_dir)
         if not folder_dir.is_dir():
             return []
         return sorted(
             p.name[: -len(SUFFIX)]
             for p in self._entries(folder_dir)
-            if self._safe(p).is_file() and p.name.endswith(SUFFIX) and not p.name.startswith(".")
+            if safe_path(p).is_file() and p.name.endswith(SUFFIX) and not p.name.startswith(".")
         )
 
     # -- reads ---------------------------------------------------------------
@@ -217,17 +289,17 @@ class AgeStore:
         p = self._existing(folder, item_name)
         return (await self._decrypt(p))["password"]
 
-    async def get_login(self, folder: str, item_name: str) -> dict:
+    async def get_login(self, folder: str, item_name: str) -> LoginRecord:
         p = self._existing(folder, item_name)
         return await self._decrypt(p)
 
-    def _listed(self, folder_dir: Path) -> list[dict]:
+    def _listed(self, folder_dir: Path) -> list[ListedItem]:
         """Names with the time each was added. Edits keep a file's mtime, so it
         is the add time; a name gone since the directory read is skipped."""
-        items = []
+        items: list[ListedItem] = []
         for name in self._iter_items(folder_dir):
             try:
-                added = int(self._safe(folder_dir / (name + SUFFIX)).stat().st_mtime)
+                added = int(safe_path(folder_dir / (name + SUFFIX)).stat().st_mtime)
             except FileNotFoundError:
                 continue
             items.append({"name": name, "added": added})
@@ -236,10 +308,10 @@ class AgeStore:
     # Listing scans touch every file in the vault. They run in a worker thread
     # so one large vault does not stall every other request on the event loop.
 
-    async def list_secrets(self, folder: str | None = None) -> list[dict]:
+    async def list_secrets(self, folder: str | None = None) -> list[SecretGroup]:
         return await asyncio.to_thread(self._list_secrets, folder)
 
-    def _list_secrets(self, folder: str | None) -> list[dict]:
+    def _list_secrets(self, folder: str | None) -> list[SecretGroup]:
         if folder is not None:
             try:
                 d = self._folder_dir(folder)
@@ -250,49 +322,49 @@ class AgeStore:
                 return []
             return [{"folder": folder, "items": items}]
 
-        result: list[dict] = []
+        result: list[SecretGroup] = []
         for f in self._iter_folders():
             items = self._listed(self._root / f)
             if items:
                 result.append({"folder": f, "items": items})
         return result
 
-    async def list_folders(self) -> list[dict]:
+    async def list_folders(self) -> list[FolderEntry]:
         return [{"name": f} for f in await asyncio.to_thread(self._iter_folders)]
 
-    async def search_secrets(self, query: str) -> list[dict]:
+    async def search_secrets(self, query: str) -> list[SearchResult]:
         return await asyncio.to_thread(self._search_secrets, query)
 
-    def _search_secrets(self, query: str) -> list[dict]:
+    def _search_secrets(self, query: str) -> list[SearchResult]:
         q = query.strip().lower()
         if not q:
             return []
-        results: list[dict] = []
+        results: list[SearchResult] = []
         for f in self._iter_folders():
             for name in self._iter_items(self._root / f):
                 if q in name.lower():
                     results.append({"folder": f, "item_name": name})
         return results
 
-    async def list_trash(self) -> list[dict]:
+    async def list_trash(self) -> list[TrashEntry]:
         return await asyncio.to_thread(self._list_trash)
 
-    def _list_trash(self) -> list[dict]:
-        trash = self._safe(self._root / TRASH_DIR)
+    def _list_trash(self) -> list[TrashEntry]:
+        trash = safe_path(self._root / TRASH_DIR)
         if not trash.is_dir():
             return []
-        result: list[dict] = []
+        result: list[TrashEntry] = []
         for folder_dir in self._entries(trash):
-            if not self._safe(folder_dir).is_dir():
+            if not safe_path(folder_dir).is_dir():
                 continue
             for p in self._entries(folder_dir):
-                if not (self._safe(p).is_file() and p.name.endswith(SUFFIX)):
+                if not (safe_path(p).is_file() and p.name.endswith(SUFFIX)):
                     continue
                 try:
                     mtime = p.stat().st_mtime
                 except FileNotFoundError:
                     continue  # recovered or purged concurrently
-                deleted = datetime.fromtimestamp(mtime, tz=timezone.utc)
+                deleted = datetime.fromtimestamp(mtime, tz=UTC)
                 result.append({
                     "folder": folder_dir.name,
                     "name": p.name[: -len(SUFFIX)],
@@ -303,7 +375,7 @@ class AgeStore:
 
     # -- writes --------------------------------------------------------------
 
-    async def _create(self, folder: str, item_name: str, record: dict) -> None:
+    async def _create(self, folder: str, item_name: str, record: LoginRecord) -> None:
         async with self._lock:
             self._require_folder(folder)
             p = self._item_path(folder, item_name)
@@ -348,14 +420,12 @@ class AgeStore:
             if p.exists():
                 raise ConflictError(f"Item already exists: {item_name}")
             os.replace(t, p)
-            try:
+            with contextlib.suppress(OSError):
                 t.parent.rmdir()
-            except OSError:
-                pass
 
     async def empty_trash(self) -> None:
         async with self._lock:
-            trash = self._safe(self._root / TRASH_DIR)
+            trash = safe_path(self._root / TRASH_DIR)
             if trash.is_dir():
                 shutil.rmtree(trash)
 
@@ -381,8 +451,8 @@ class AgeStore:
             nd = self._folder_dir(new_name)
             if nd.exists():
                 raise ConflictError(f"Folder already exists: {new_name}")
-            old_trash = self._safe(self._root / TRASH_DIR / folder)
-            new_trash = self._safe(self._root / TRASH_DIR / new_name)
+            old_trash = safe_path(self._root / TRASH_DIR / folder)
+            new_trash = safe_path(self._root / TRASH_DIR / new_name)
             if old_trash.is_dir() and new_trash.exists():
                 raise ConflictError(f"Trash already has a folder named {new_name}")
             d.rename(nd)
@@ -409,11 +479,11 @@ class AgeStore:
     # -- startup -------------------------------------------------------------
 
     async def validate(self) -> None:
-        self._safe(self._root)
-        self._safe(self._identity)
-        self._safe(self._recipients)
+        safe_path(self._root)
+        safe_path(self._identity)
+        safe_path(self._recipients)
         for path in self._root.rglob("*"):
-            self._safe(path)
+            safe_path(path)
         if not self._root.is_dir():
             raise InternalError(f"Store directory missing: {self._root}")
         if not self._identity.is_file():
@@ -428,13 +498,9 @@ class AgeStore:
                 f"(move/rename never re-encrypt): {nested[0]}"
             )
 
-        pubs = (await self._run("age-keygen", "-y", str(self._identity))).decode().split()
-        recipients = [
-            line.strip()
-            for line in self._recipients.read_text().splitlines()
-            if line.strip() and not line.lstrip().startswith("#")
-        ]
-        if not any(pub in recipients for pub in pubs):
+        pubs = (await self._run("age-keygen", "-y", str(self._identity))).decode()
+        recipients = read_recipients(self._recipients)
+        if not recipients_match(pubs, recipients):
             raise InternalError(
                 "The server identity's public key is not listed in .age-recipients; "
                 "new writes would be unreadable by this server"
